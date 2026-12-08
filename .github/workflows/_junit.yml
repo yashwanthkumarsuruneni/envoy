@@ -44,6 +44,12 @@ on:
         description: Upload what is collected to the bucket.
         type: boolean
         default: false
+      reindex:
+        description: >-
+          Index each month of the window from all of its runs in the bucket, rather than adding
+          the runs uploaded to its index as it is.
+        type: boolean
+        default: false
 
 env:
   _TS_0: &ts-gcp-setup envoyproxy/toolshed/actions/gcp/setup@36591bc7042548d10c177e4ae5d37d704c37f298  # actions-v0.4.42
@@ -175,6 +181,7 @@ jobs:
       env:
         BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
         MONTHS: ${{ needs.slices.outputs.months }}
+        REINDEX: ${{ inputs.reindex }}
       run: |
         mkdir -p runs
         if [[ -z "$BUCKET" ]]; then
@@ -260,18 +267,40 @@ jobs:
             fi
         done
         # The index of each month of the window, of all of its runs that are kept, those of
-        # earlier collections too.
-        mkdir -p ../kept ../months
-        # Listed before it is gone over, so that a listing which fails stops here, rather than
-        # an index being made of only some of the month.
-        LISTING="$(listing "${URL}/")"
+        # earlier collections too: the runs uploaded now added to its index as it was, or, when
+        # asked to be, or there is none, made again from all of its runs in the bucket, which
+        # also mends one that missed some.
+        mkdir -p ../kept ../index ../months
+        INDEXES="$(listing "gs://${BUCKET}/junit/months/")"
+        FULL=()
         for month in ${MONTHS}; do
-            for day in $(grep -o "/${month}-[0-9][0-9]/$" <<< "$LISTING" | tr -d /); do
-                mkdir -p "../kept/${day}"
-                gcloud storage cp "${URL}/${day}/*.json" "../kept/${day}/"
-            done
+            if [[ "$REINDEX" != "true" ]] && grep -qx "gs://${BUCKET}/junit/months/${month}.json" <<< "$INDEXES"; then
+                gcloud storage cp "gs://${BUCKET}/junit/months/${month}.json" ../index/
+            else
+                FULL+=("$month")
+            fi
         done
-        python3 ../source/ci/junit/index.py --runs ../kept --out ../months
+        if [[ ${#FULL[@]} -gt 0 ]]; then
+            # Listed before it is gone over, so that a listing which fails stops here, rather
+            # than an index being made of only some of the month.
+            LISTING="$(listing "${URL}/")"
+            for month in "${FULL[@]}"; do
+                for day in $(grep -o "/${month}-[0-9][0-9]/$" <<< "$LISTING" | tr -d /); do
+                    mkdir -p "../kept/${day}"
+                    gcloud storage cp "${URL}/${day}/*.json" "../kept/${day}/"
+                done
+            done
+        fi
+        # Those uploaded now, as they are in the bucket, as well.
+        for day in */; do
+            day="${day%/}"
+            jsons=("${day}"/*.json)
+            if [[ ${#jsons[@]} -gt 0 ]]; then
+                mkdir -p "../kept/${day}"
+                cp "${jsons[@]}" "../kept/${day}/"
+            fi
+        done
+        python3 ../source/ci/junit/index.py --runs ../kept --kept ../index --out ../months
         if compgen -G "../months/*.json" > /dev/null; then
             gcloud storage cp --content-type=application/json --cache-control=no-cache \
                 ../months/*.json "gs://${BUCKET}/junit/months/"

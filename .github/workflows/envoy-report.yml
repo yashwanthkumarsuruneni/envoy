@@ -19,10 +19,10 @@ on:
   # New Year's Day, for the year which just ended, once its last month is in. It is posted, and
   # kept.
   - cron: '1 5 1 1 *'
-  # Every 15 minutes, the data the CI site and the badges are of is kept current: this month so
+  # Every 10 minutes, the data the CI site and the badges are of is kept current: this month so
   # far, its badges, the on-call rotation, and the JUnit XML of the runs of the last few hours.
   # Nothing is posted. Off the hour, as GitHub is busiest on it.
-  - cron: '7,37,52 * * * *'
+  - cron: '2,12,32,42,52 * * * *'
   - cron: '22 1-5,7-11,13-17,19-23 * * *'
   # Every six hours, in place of the run at :22, as above, but with the jobs of every failed run
   # fetched again, in case one was rerun, and the JUnit XML of the last day and a bit, in case a
@@ -65,7 +65,7 @@ on:
         default: '#envoy-ci'
       live:
         description: >-
-          Keep the data of the CI site and badges current, as every 15 minutes, rather than
+          Keep the data of the CI site and badges current, as every 10 minutes, rather than
           report.
         type: boolean
         default: false
@@ -163,7 +163,7 @@ jobs:
           || github.event_name == 'workflow_dispatch')
       && (github.event.schedule
           || !contains(github.actor, '[bot]'))
-      && github.event.schedule != '7,37,52 * * * *'
+      && github.event.schedule != '2,12,32,42,52 * * * *'
       && github.event.schedule != '22 1-5,7-11,13-17,19-23 * * *'
       && github.event.schedule != '22 */6 * * *'
       && !inputs.live
@@ -306,10 +306,10 @@ jobs:
   live:
     # This month so far, from the checks of its commits, as is reported on above. The jobs of
     # runs which failed are kept with it, and only those of other runs are fetched, as there are
-    # not the requests for all of them every 15 minutes.
+    # not the requests for all of them every 10 minutes.
     if: >-
       github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
+      && (github.event.schedule == '2,12,32,42,52 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
@@ -428,21 +428,29 @@ jobs:
         URL="gs://${BUCKET}/${PREFIX}"
         # Short-lived in caches, as each is replaced in place.
         CACHE="public, max-age=60"
+        # At once, as each takes a while to start, and each fails the step if it fails.
+        pids=()
         if [[ "$JOBS" == "true" ]]; then
             gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
-                ci-report-jobs.json "${URL}/jobs/${MONTH}.json"
+                ci-report-jobs.json "${URL}/jobs/${MONTH}.json" &
+            pids+=($!)
         fi
         if [[ "$REPORT" == "true" ]]; then
             gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
-                ci-report.json "${URL}/month/${MONTH}.json"
+                ci-report.json "${URL}/month/${MONTH}.json" &
+            pids+=($!)
             echo "Uploaded to \`${URL}/month/${MONTH}.json\`" >> "${GITHUB_STEP_SUMMARY}"
         else
             echo "\`${URL}/month/${MONTH}.json\` is as it was" >> "${GITHUB_STEP_SUMMARY}"
         fi
         if [[ -d badge ]]; then
             gcloud storage cp --recursive --content-type=application/json --cache-control="$CACHE" \
-                badge "${URL}/"
+                badge "${URL}/" &
+            pids+=($!)
         fi
+        for pid in "${pids[@]}"; do
+            wait "$pid"
+        done
 
   junit:
     # The JUnit XML of the runs of the last few hours, or every six hours of the last day and a
@@ -451,7 +459,7 @@ jobs:
     # six, as a day of runs takes a job about an hour.
     if: >-
       github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
+      && (github.event.schedule == '2,12,32,42,52 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
@@ -470,6 +478,9 @@ jobs:
       slice-hours: ${{ (github.event.schedule == '22 */6 * * *' || fromJSON(inputs.junit-since-hours || '0') > 6) && 6 || 0 }}
       collect-again-before: ${{ inputs.junit-collect-again-before }}
       upload: true
+      # The index of each month made again from all of its runs every six hours, which mends one
+      # that missed some, and otherwise only added to.
+      reindex: ${{ github.event.schedule == '22 */6 * * *' }}
     secrets:
       gcp-key: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_TRUSTED }}
 
@@ -480,7 +491,7 @@ jobs:
     # to try it out.
     if: >-
       github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
+      && (github.event.schedule == '2,12,32,42,52 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
@@ -619,10 +630,15 @@ jobs:
         URL="gs://${BUCKET}/oncall"
         # Short-lived in caches, as each is replaced in place.
         CACHE="public, max-age=60"
+        # At once, as each takes a while to start.
         gcloud storage cp --content-type=application/json --cache-control="$CACHE" \
-            rotation/rotation.json "${URL}/rotation.json"
+            rotation/rotation.json "${URL}/rotation.json" &
+        json=$!
         gcloud storage cp --content-type=text/calendar --cache-control="$CACHE" \
-            rotation/rotation.ics "${URL}/rotation.ics"
+            rotation/rotation.ics "${URL}/rotation.ics" &
+        ics=$!
+        wait "$json"
+        wait "$ics"
         # Last, as it says that the rest is there.
         gcloud storage cp --content-type=text/plain --cache-control=no-cache \
             rotation/published.txt "${URL}/published.txt"
@@ -634,7 +650,7 @@ jobs:
     # a run of the toolshed's CI, to try it out, in `ci-preview/`.
     if: >-
       github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
+      && (github.event.schedule == '2,12,32,42,52 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
@@ -756,7 +772,7 @@ jobs:
       always()
       && !cancelled()
       && github.repository == 'envoyproxy/envoy'
-      && (github.event.schedule == '7,37,52 * * * *'
+      && (github.event.schedule == '2,12,32,42,52 * * * *'
           || github.event.schedule == '22 1-5,7-11,13-17,19-23 * * *'
           || github.event.schedule == '22 */6 * * *'
           || inputs.live)
@@ -770,7 +786,7 @@ jobs:
     env:
       BUCKET: ${{ vars.GCS_ARTIFACT_BUCKET_POST }}
       # How often the data is updated, in seconds, as it is scheduled above.
-      EVERY: 900
+      EVERY: 600
     steps:
     - name: What there is
       # With `pipefail`, so that a listing which fails is not passed over by what it is piped to.
